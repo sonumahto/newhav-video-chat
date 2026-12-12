@@ -1,25 +1,117 @@
-'use strict';
-const express=require('express'),http=require('http'),fs=require('fs'),path=require('path'),crypto=require('crypto'),bcrypt=require('bcryptjs'),jwt=require('jsonwebtoken'),helmet=require('helmet'),{rateLimit}=require('express-rate-limit'),{Server}=require('socket.io'),{Pool}=require('pg');
-const SECRET=process.env.JWT_SECRET,URL=process.env.DATABASE_URL;
-if(!SECRET||SECRET.length<32)throw Error('JWT_SECRET must be at least 32 characters');
-if(!URL)throw Error('DATABASE_URL is required; configure your Supabase Postgres connection string on Render');
-const pool=new Pool({connectionString:URL,max:5,connectionTimeoutMillis:10000,idleTimeoutMillis:30000});
-const app=express(),server=http.createServer(app),io=new Server(server,{maxHttpBufferSize:32000});
-app.use(helmet({contentSecurityPolicy:false}));app.use(express.json({limit:'8kb'}));app.use('/api',rateLimit({windowMs:900000,limit:100}));app.use(express.static(path.join(__dirname,'public')));
-app.get('/',(req,res)=>res.sendFile(path.join(__dirname,'public','index.html')));
-const issue=u=>jwt.sign({sub:u.id},SECRET,{expiresIn:'7d'});
-const lookup=async id=>(await pool.query('SELECT id,username FROM users WHERE id=$1',[id])).rows[0];
-app.post('/api/register',async(req,res)=>{try{const {username,password}=req.body||{};if(typeof username!=='string'||!/^[a-zA-Z0-9_]{3,24}$/.test(username)||typeof password!=='string'||password.length<8||password.length>128)return res.status(400).json({error:'Username must be 3-24 letters, numbers or underscores; password 8-128 characters.'});const id=crypto.randomUUID(),hash=await bcrypt.hash(password,12);await pool.query('INSERT INTO users(id,username,hash) VALUES($1,$2,$3)',[id,username,hash]);res.json({token:issue({id}),username})}catch(e){if(e.code==='23505')return res.status(409).json({error:'Username already exists'});console.error('Registration failed',e);res.status(500).json({error:'Database temporarily unavailable'})}});
-app.post('/api/login',async(req,res)=>{try{const {username,password}=req.body||{};if(typeof username!=='string'||typeof password!=='string')return res.status(401).json({error:'Invalid credentials'});const u=(await pool.query('SELECT id,username,hash FROM users WHERE lower(username)=lower($1)',[username])).rows[0];if(!u||!(await bcrypt.compare(password,u.hash)))return res.status(401).json({error:'Invalid credentials'});res.json({token:issue(u),username:u.username})}catch(e){console.error('Login failed',e);res.status(500).json({error:'Database temporarily unavailable'})}});
-app.get('/api/me',async(req,res)=>{try{const p=jwt.verify((req.headers.authorization||'').replace(/^Bearer /,''),SECRET),u=await lookup(p.sub);if(!u)return res.status(401).json({error:'Unauthorized'});res.json({username:u.username})}catch(e){res.status(e.name==='JsonWebTokenError'||e.name==='TokenExpiredError'?401:500).json({error:'Unable to authenticate'})}});
-const sessions=new Map(),queue=[];function dequeue(id){let n;while((n=queue.indexOf(id))!==-1)queue.splice(n,1)}function leave(s){if(!s.peer)return;const other=sessions.get(s.peer);s.peer=null;if(other&&other.peer===s.id){other.peer=null;io.to(other.id).emit('partner-left')}}function match(){while(queue.length>1){const a=sessions.get(queue.shift()),b=sessions.get(queue.shift());if(!a||!b||!a.search||!b.search)continue;a.search=b.search=false;a.peer=b.id;b.peer=a.id;io.to(a.id).emit('matched',{initiator:true,partner:b.name});io.to(b.id).emit('matched',{initiator:false,partner:a.name})}}
-io.use(async(socket,next)=>{try{const p=jwt.verify(socket.handshake.auth?.token||'',SECRET),u=await lookup(p.sub);if(!u)throw Error();socket.data.user=u;next()}catch{next(new Error('Authentication required'))}});
-io.on('connection',socket=>{const s={id:socket.id,name:socket.data.user.username,userId:socket.data.user.id,peer:null,search:false,last:0};sessions.set(s.id,s);
-socket.on('find',()=>{if(s.search||s.peer)return;s.search=true;queue.push(s.id);socket.emit('searching');match()});
-socket.on('next',()=>{dequeue(s.id);leave(s);s.search=true;queue.push(s.id);socket.emit('searching');match()});
-socket.on('stop',()=>{dequeue(s.id);s.search=false;leave(s);socket.emit('stopped')});
-socket.on('signal',d=>{if(s.peer&&d&&['offer','answer','candidate'].includes(d.type)&&JSON.stringify(d).length<24000)io.to(s.peer).emit('signal',d)});
-socket.on('chat',text=>{if(!s.peer||typeof text!=='string'||Date.now()-s.last<250)return;const msg=text.trim().slice(0,1000);if(!msg)return;s.last=Date.now();io.to(s.peer).emit('chat',{from:s.name,text:msg});socket.emit('chat-sent',msg)});
-socket.on('report',async reason=>{if(!s.peer)return;const peer=sessions.get(s.peer);try{await pool.query('INSERT INTO reports(reporter_id,reported_id,reason) VALUES($1,$2,$3)',[s.userId,peer?.userId||null,String(reason||'Inappropriate behavior').slice(0,300)]);leave(s);s.search=false;socket.emit('reported')}catch(e){console.error('Report failed',e);socket.emit('report-error','Unable to save report. Try again.')}});
-socket.on('disconnect',()=>{dequeue(s.id);leave(s);sessions.delete(s.id)})});
-async function start(){await pool.query('SELECT 1');await pool.query(`CREATE TABLE IF NOT EXISTS users (id UUID PRIMARY KEY, username VARCHAR(24) NOT NULL, hash TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`);await pool.query('CREATE UNIQUE INDEX IF NOT EXISTS users_username_lower_idx ON users (lower(username))');await pool.query(`CREATE TABLE IF NOT EXISTS reports (id BIGSERIAL PRIMARY KEY, reporter_id UUID, reported_id UUID, reason TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT NOW())`);server.listen(process.env.PORT||3000,'0.0.0.0',()=>console.log('NewHav with persistent Postgres running'))}start().catch(e=>{console.error('Database startup failed',e);process.exit(1)});
+const express = require('express');
+const http = require('http');
+const { Server } = require('socket.io');
+const helmet = require('helmet');
+const rateLimit = require('express-rate-limit');
+
+const app = express();
+const server = http.createServer(app);
+const io = new Server(server, {
+  cors: { origin: false },
+  maxHttpBufferSize: 1e5,
+  pingInterval: 25000,
+  pingTimeout: 20000
+});
+const PORT = process.env.PORT || 3000;
+const queue = [];
+const partners = new Map();
+const reports = [];
+const lastAction = new Map();
+
+app.disable('x-powered-by');
+app.use(helmet({ contentSecurityPolicy: false, crossOriginEmbedderPolicy: false }));
+app.use(rateLimit({ windowMs: 60 * 1000, limit: 180, standardHeaders: true, legacyHeaders: false }));
+app.use(express.static('public', { extensions: ['html'] }));
+app.get('/health', (_req, res) => res.json({ ok: true, service: 'aura-video-chat' }));
+// Serve TURN ICE configuration from the server so provider credentials are not exposed in browser code.
+app.get('/api/ice-servers', async (_req, res) => {
+  const credentialUrl = process.env.METERED_TURN_CREDENTIAL_URL;
+  if (!credentialUrl) {
+    return res.status(503).json({ error: 'TURN is not configured yet.' });
+  }
+  try {
+    const response = await fetch(credentialUrl, { headers: { accept: 'application/json' } });
+    if (!response.ok) throw new Error(`TURN provider returned HTTP ${response.status}`);
+    const iceServers = await response.json();
+    if (!Array.isArray(iceServers) || iceServers.length === 0) {
+      throw new Error('TURN provider returned an invalid ICE server list');
+    }
+    res.set('Cache-Control', 'no-store');
+    return res.json({ iceServers });
+  } catch (error) {
+    console.error('Unable to load TURN ICE servers:', error.message);
+    return res.status(502).json({ error: 'Unable to load TURN configuration.' });
+  }
+});
+app.get('*', (_req, res) => res.sendFile(require('path').join(__dirname, 'public', 'index.html')));
+
+function onlineCount(){ return io.engine.clientsCount; }
+function broadcastCount(){ io.emit('online-count', onlineCount()); }
+function removeFromQueue(id){
+  const i=queue.indexOf(id); if(i!==-1) queue.splice(i,1);
+}
+function detach(id, notify=true){
+  removeFromQueue(id);
+  const other=partners.get(id);
+  partners.delete(id);
+  if(other){
+    partners.delete(other);
+    const peer=io.sockets.sockets.get(other);
+    if(peer && notify) peer.emit('peer-left');
+  }
+}
+function allowed(socket, key, cooldown=700){
+  const now=Date.now(), prev=lastAction.get(`${socket.id}:${key}`)||0;
+  if(now-prev<cooldown) return false;
+  lastAction.set(`${socket.id}:${key}`,now); return true;
+}
+function joinQueue(socket){
+  if(partners.has(socket.id)) return;
+  removeFromQueue(socket.id);
+  while(queue.length){
+    const otherId=queue.shift();
+    const other=io.sockets.sockets.get(otherId);
+    if(!other || otherId===socket.id || partners.has(otherId)) continue;
+    partners.set(socket.id,otherId); partners.set(otherId,socket.id);
+    socket.emit('matched',{peerId:otherId,initiator:true});
+    other.emit('matched',{peerId:socket.id,initiator:false});
+    return;
+  }
+  queue.push(socket.id);
+  socket.emit('queued');
+}
+io.on('connection', socket => {
+  broadcastCount();
+  socket.on('join-queue',()=>{
+    if(!allowed(socket,'queue')) return;
+    joinQueue(socket);
+  });
+  socket.on('next',()=>{
+    if(!allowed(socket,'next',300)) return;
+    detach(socket.id,true);
+  });
+  socket.on('leave',()=>detach(socket.id,true));
+  socket.on('signal',({to,data}={})=>{
+    if(!to || partners.get(socket.id)!==to || !data || typeof data!=='object') return;
+    const target=io.sockets.sockets.get(to);
+    if(target) target.emit('signal',{from:socket.id,data});
+  });
+  socket.on('chat-message',({message}={})=>{
+    if(!allowed(socket,'chat',250) || typeof message!=='string') return;
+    const clean=message.trim().slice(0,500);
+    const other=partners.get(socket.id);
+    if(!clean || !other) return;
+    io.to(other).emit('chat-message',{message:clean});
+  });
+  socket.on('report',({reason}={})=>{
+    const other=partners.get(socket.id);
+    if(!other || typeof reason!=='string' || !reason.trim()) return;
+    reports.push({at:new Date().toISOString(),reporter:socket.id,reported:other,reason:reason.trim().slice(0,500)});
+    // Reports are intentionally kept in memory only. Configure durable, access-controlled moderation storage before public production use.
+    socket.emit('reported');
+    detach(socket.id,true);
+  });
+  socket.on('disconnect',()=>{detach(socket.id,true);lastAction.forEach((_v,k)=>{if(k.startsWith(socket.id+':'))lastAction.delete(k);});broadcastCount();});
+});
+
+server.listen(PORT,'0.0.0.0',()=>console.log(`Aura server listening on ${PORT}`));
