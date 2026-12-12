@@ -1,17 +1,18 @@
-# NewHav random 1v1 video chat
+# NewHav persistent database upgrade
 
-Independent prototype with login, random matching, WebRTC video/audio, text messaging, Next, Stop, mute, camera, and report controls.
+This is a **drop-in backend upgrade** for the existing working GitHub repository. Keep your current `public/index.html` and `public/app.js` unchanged. Replace only root `server.js` and root `package.json` with the included files.
 
-## Local Windows CMD
-1. Run `npm install` inside this folder.
-2. Run `set JWT_SECRET=replace-with-your-own-long-random-secret-32chars`.
-3. Run `npm start` and open http://localhost:3000.
+## Configure Supabase
+1. Create a Supabase project (free plan if available).
+2. In the Supabase dashboard select **Connect** and choose the **Session pooler** connection string (IPv4, port 5432). Use the exact hostname/username from the dashboard. Replace the password placeholder with your database password; percent-encode special URL characters in passwords.
+3. In Render -> your NewHav service -> Environment, add `DATABASE_URL` with that connection string. Never put it in GitHub or browser code.
+4. Keep your existing `JWT_SECRET` unchanged to avoid invalidating signed-in sessions.
+5. Commit the two replacement files to GitHub and deploy the latest commit. The server automatically creates `users` and `reports` tables on startup.
+6. Register a NEW test account, then redeploy and confirm it can still log in.
 
-## Render free hosting
-1. Upload the contents of this project folder to the root of a GitHub repository.
-2. In Render, create a Web Service from that repository (or use the included render.yaml blueprint).
-3. Choose Free, build command `npm install`, start command `npm start`. Set a strong JWT_SECRET environment variable (render.yaml generates one).
-4. Test the resulting HTTPS URL with two accounts on separate browsers/devices.
-
-## Important limitations
-This is a test prototype, not a public-production-ready chat service. Render Free has an ephemeral filesystem, so local JSON accounts and reports can disappear after restart, redeploy, or sleep. Use disposable test accounts only. Add a persistent database, abuse controls, moderation, age safeguards, TURN credentials, and security/privacy review before public launch. STUN alone may fail on restrictive networks. NewHav trademark and domain availability have NOT been legally cleared.
+## Important
+- Previous accounts in `data/users.json` are **not automatically migrated**. If the old Render service has already restarted or slept, those files may be gone. Users should register again.
+- The app will refuse to start until `DATABASE_URL` is set and the database is reachable. Set it on Render before deploying the replacement code.
+- This keeps WebRTC, matching, and chat in memory; only user accounts and reports are persisted. A single Render instance is still assumed.
+- Supabase free projects can pause due to inactivity; verify current plan limits.
+- For public launch, implement stronger authentication, moderation, age checks, data retention, privacy policies, backups, and TURN servers.
