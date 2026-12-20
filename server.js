@@ -8,6 +8,70 @@ const app=express(),server=http.createServer(app),io=new Server(server,{maxHttpB
 app.use(helmet({contentSecurityPolicy:false}));app.use(express.json({limit:'8kb'}));app.use('/api',rateLimit({windowMs:900000,limit:100}));app.use(express.static(path.join(__dirname,'public')));
 app.get('/',(req,res)=>res.sendFile(path.join(__dirname,'public','index.html')));
 const issue=u=>jwt.sign({sub:u.id},SECRET,{expiresIn:'7d'});
+app.get('/api/turn', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+
+  try {
+    const bearer = req.headers.authorization || '';
+    const token = bearer.replace(/^Bearer /, '');
+
+    const decoded = jwt.verify(token, SECRET);
+    const user = await lookup(decoded.sub);
+
+    if (!user) {
+      return res.status(401).json({
+        error: 'Unauthorized'
+      });
+    }
+
+    const domain = process.env.METERED_DOMAIN;
+    const secret = process.env.METERED_SECRET_KEY;
+
+    if (!domain || !secret) {
+      return res.status(503).json({
+        error: 'TURN configuration missing'
+      });
+    }
+
+    const url = new URL(
+      `https://${domain}/api/v1/turn/credentials`
+    );
+
+    url.searchParams.set('secretKey', secret);
+
+    const response = await fetch(url, {
+      signal: AbortSignal.timeout(10000)
+    });
+
+    if (!response.ok) {
+      throw new Error(`Metered API error: ${response.status}`);
+    }
+
+    const iceServers = await response.json();
+
+    if (!Array.isArray(iceServers)) {
+      throw new Error('Invalid ICE server response');
+    }
+
+    res.json(iceServers);
+
+  } catch (error) {
+    if (
+      error.name === 'JsonWebTokenError' ||
+      error.name === 'TokenExpiredError'
+    ) {
+      return res.status(401).json({
+        error: 'Unauthorized'
+      });
+    }
+
+    console.error('TURN configuration failed:', error.message);
+
+    res.status(503).json({
+      error: 'TURN configuration unavailable'
+    });
+  }
+});
 const lookup=async id=>(await pool.query('SELECT id,username FROM users WHERE id=$1',[id])).rows[0];
 app.post('/api/register',async(req,res)=>{try{const {username,password}=req.body||{};if(typeof username!=='string'||!/^[a-zA-Z0-9_]{3,24}$/.test(username)||typeof password!=='string'||password.length<8||password.length>128)return res.status(400).json({error:'Username must be 3-24 letters, numbers or underscores; password 8-128 characters.'});const id=crypto.randomUUID(),hash=await bcrypt.hash(password,12);await pool.query('INSERT INTO users(id,username,hash) VALUES($1,$2,$3)',[id,username,hash]);res.json({token:issue({id}),username})}catch(e){if(e.code==='23505')return res.status(409).json({error:'Username already exists'});console.error('Registration failed',e);res.status(500).json({error:'Database temporarily unavailable'})}});
 app.post('/api/login',async(req,res)=>{try{const {username,password}=req.body||{};if(typeof username!=='string'||typeof password!=='string')return res.status(401).json({error:'Invalid credentials'});const u=(await pool.query('SELECT id,username,hash FROM users WHERE lower(username)=lower($1)',[username])).rows[0];if(!u||!(await bcrypt.compare(password,u.hash)))return res.status(401).json({error:'Invalid credentials'});res.json({token:issue(u),username:u.username})}catch(e){console.error('Login failed',e);res.status(500).json({error:'Database temporarily unavailable'})}});
