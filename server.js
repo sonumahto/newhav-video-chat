@@ -27,7 +27,7 @@ app.get('/api/turn', async (req, res) => {
     const domain = process.env.METERED_DOMAIN;
     const secret = process.env.METERED_SECRET_KEY;
 
-    if (!domain || !secret) {
+    if (!domain || !process.env.METERED_TURN_API_KEY) {
       return res.status(503).json({
         error: 'TURN configuration missing'
       });
@@ -37,7 +37,10 @@ app.get('/api/turn', async (req, res) => {
   `https://${domain}/api/v1/turn/credentials`
 );
 
-    url.searchParams.set('secretKey', secret);
+    url.searchParams.set(
+  'apiKey',
+  process.env.METERED_TURN_API_KEY
+);
 
     const response = await fetch(url, {
       signal: AbortSignal.timeout(10000)
