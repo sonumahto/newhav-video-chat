@@ -33,9 +33,9 @@ app.get('/api/turn', async (req, res) => {
       });
     }
 
-    const url = new URL(
-      `https://${domain}/api/v1/turn/credentials`
-    );
+    const url = new globalThis.URL(
+  `https://${domain}/api/v1/turn/credentials`
+);
 
     url.searchParams.set('secretKey', secret);
 
